@@ -9,31 +9,44 @@ A single-file .NET 11 MCP server that serves an Agent Skill over standard input/
 
 The app pins `ModelContextProtocol.Extensions.Skills` 2.4.0 and `Microsoft.Extensions.Hosting` 11.0.0 in `app.cs`. The SDK's Skills extension APIs are experimental, and its extension specification is beta.
 
-## Build and run
+## Run the server
 
 From the repository directory:
 
 ```shell
-dotnet build app.cs --verbosity quiet
-dotnet run --file app.cs --no-build
+dotnet run app.cs
 ```
 
-The second command starts a stdio server, not an interactive chat: it waits for an MCP client to send JSON-RPC messages. Close standard input or stop the process to exit. Build first so the client launch does not mix build output with protocol messages. Server logs go to stderr; stdout is reserved for MCP messages.
+This starts a stdio server, not an interactive chat: it waits for MCP JSON-RPC messages on standard input and writes responses to standard output. Server logs go to stderr. Press Ctrl+C to stop it.
 
-For an MCP client that supports stdio servers, a typical configuration is:
+## Connect an MCP application
 
-```json
-{
-  "mcpServers": {
-    "skills-example": {
-      "command": "dotnet",
-      "args": ["run", "--file", "/absolute/path/to/app.cs", "--no-build"]
+This server uses **stdio**, not HTTP: an MCP application starts and communicates with its own server process. It cannot connect to a process already running in a separate terminal. Stop the manual `dotnet run app.cs` process before configuring your application.
+
+1. Build the app from the repository directory:
+
+   ```shell
+   dotnet build app.cs --verbosity quiet
+   ```
+
+2. Add a stdio server to your MCP application's configuration. For applications using the common `mcpServers` JSON format:
+
+   ```json
+   {
+    "mcpServers": {
+      "skills-example": {
+        "command": "dotnet",
+        "args": ["run", "--file", "/absolute/path/to/app.cs", "--no-build"]
+      }
     }
-  }
-}
-```
+   }
+   ```
 
-Replace the path with the absolute path to this checkout's `app.cs`, and build it first as above. On Windows, use an absolute Windows path and escape backslashes in JSON, for example `C:\\path\\to\\app.cs`. Configuration locations and formats vary by client.
+   Replace the path with the absolute path to this checkout's `app.cs`. On Windows, escape backslashes in JSON, for example `C:\\path\\to\\app.cs`. The application must be able to find `dotnet` on its PATH. Configuration locations and formats vary by application.
+
+3. Restart or reload the MCP application and enable the server if required. The application launches `dotnet` itself; `--no-build` prevents build output from interfering with the MCP protocol on stdout. Rebuild after changing `app.cs` or its dependencies.
+
+To try it, ask a skills-compatible application to write release notes for “added CSV export; fixed duplicate notifications.” A client that supports MCP resources but not the Skills extension can instead browse or read the resources explicitly; it may not automatically apply their instructions.
 
 ## How the skill works
 
@@ -46,68 +59,4 @@ A compatible host discovers the skill, retrieves its entry, reads and verifies t
 
 **Client support varies.** A generic MCP client may list/read the resources without understanding the experimental Skills extension or automatically loading them as skills. An MCP resource alone does not ensure the model follows its instructions. A host must explicitly support the extension and the skill-loading workflow; some clients may implement a different skills discovery convention. Check your client's documentation.
 
-## Test the protocol
-
-After building, save the following as `smoke-test.py` outside the repository (Python 3 required) and run it from the repository directory with `python path/to/smoke-test.py`. It starts the server, initializes an MCP session, discovers the skill and reads both resources. The test speaks JSON-RPC directly and does not require an LLM or a skills-aware client.
-
-```python
-import hashlib
-import json
-import subprocess
-
-process = subprocess.Popen(
-    ["dotnet", "run", "--file", "app.cs", "--no-build"],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"
-)
-
-def send(method, params=None, request_id=None):
-    message = {"jsonrpc": "2.0", "method": method}
-    if params is not None:
-        message["params"] = params
-    if request_id is not None:
-        message["id"] = request_id
-    process.stdin.write(json.dumps(message) + "\n")
-    process.stdin.flush()
-
-def receive(request_id):
-    while True:
-        line = process.stdout.readline()
-        if not line:
-            raise RuntimeError("Server exited before responding")
-        message = json.loads(line)
-        if message.get("id") == request_id:
-            if "error" in message:
-                raise RuntimeError(message["error"])
-            return message["result"]
-
-try:
-    send("initialize", {
-        "protocolVersion": "2025-11-25",
-        "capabilities": {},
-        "clientInfo": {"name": "skills-smoke-test", "version": "1.0"}
-    }, 1)
-    result = receive(1)
-    assert "io.modelcontextprotocol/skills" in result["capabilities"]["extensions"]
-    send("notifications/initialized")
-
-    send("skills/list", {}, 2)
-    skills = receive(2)["skills"]
-    uri = "skill://release-notes/SKILL.md"
-    assert any(skill["uri"] == uri for skill in skills)
-
-    send("skills/get", {"uri": uri}, 3)
-    skill = receive(3)["skill"]
-    assert skill["frontmatter"]["name"] == "release-notes"
-    assert len(skill["resources"]) == 2
-    for request_id, resource in enumerate(skill["resources"], 4):
-        send("resources/read", {"uri": resource["uri"]}, request_id)
-        content = receive(request_id)["contents"][0]["text"].encode("utf-8")
-        assert len(content) == resource["size"]
-        assert "sha256:" + hashlib.sha256(content).hexdigest() == resource["digest"]
-        print("Verified", resource["uri"])
-finally:
-    process.stdin.close()
-    process.wait(timeout=10)
-```
-
-This smoke test checks the manifest's size and digest for both text resources; a production host must also parse and compare the fetched frontmatter before loading the skill, as described in the [SDK Skills documentation](https://csharp.sdk.modelcontextprotocol.io/v2/concepts/skills/skills.html).
+See the [SDK Skills documentation](https://csharp.sdk.modelcontextprotocol.io/v2/concepts/skills/skills.html) for host-side verification and loading.
